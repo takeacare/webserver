@@ -12,9 +12,11 @@ WebServer::WebServer(
             int port, int trigMode, int timeoutMS, bool OptLinger,
             int sqlPort, const char* sqlUser, const  char* sqlPwd,
             const char* dbName, int connPoolNum, int threadNum,
-            bool openLog, int logLevel, int logQueSize):
+            bool openLog, int logLevel, int logQueSize,
+            int subReactorNum):
             port_(port), openLinger_(OptLinger), timeoutMS_(timeoutMS), isClose_(false),
-            timer_(new HeapTimer()), threadpool_(new ThreadPool(threadNum)), epoller_(new Epoller())
+            timer_(new HeapTimer()), threadpool_(new ThreadPool(threadNum)), epoller_(new Epoller()),
+            subReactorNum_(subReactorNum), nextReactorIndex_(0)
     {
     srcDir_ = getcwd(nullptr, 256);
     assert(srcDir_);
@@ -24,6 +26,8 @@ WebServer::WebServer(
     SqlConnPool::Instance()->Init("localhost", sqlPort, sqlUser, sqlPwd, dbName, connPoolNum);
 
     InitEventMode_(trigMode);
+    InitSubReactors_();
+    
     if(!InitSocket_()) { isClose_ = true;}
 
     if(openLog) {
@@ -38,6 +42,7 @@ WebServer::WebServer(
             LOG_INFO("LogSys level: %d", logLevel);
             LOG_INFO("srcDir: %s", HttpConn::srcDir);
             LOG_INFO("SqlConnPool num: %d, ThreadPool num: %d", connPoolNum, threadNum);
+            LOG_INFO("SubReactor num: %d", subReactorNum_);
         }
     }
 }
@@ -47,6 +52,10 @@ WebServer::~WebServer() {
     isClose_ = true;
     free(srcDir_);
     SqlConnPool::Instance()->ClosePool();
+    
+    for (auto& reactor : subReactors_) {
+        reactor->Stop();
+    }
 }
 
 void WebServer::InitEventMode_(int trigMode) {
@@ -74,8 +83,23 @@ void WebServer::InitEventMode_(int trigMode) {
     HttpConn::isET = (connEvent_ & EPOLLET);
 }
 
+void WebServer::InitSubReactors_() {
+    for (int i = 0; i < subReactorNum_; i++) {
+        auto reactor = make_unique<SubReactor>(i, timeoutMS_);
+        reactor->SetConnectionEvents(connEvent_);
+        reactor->SetListenEvents(listenEvent_);
+        subReactors_.push_back(move(reactor));
+    }
+    
+    for (auto& reactor : subReactors_) {
+        reactor->Start();
+    }
+    
+    LOG_INFO("MainReactor: %d SubReactors started", subReactorNum_);
+}
+
 void WebServer::Start() {
-    int timeMS = -1;  /* epoll wait timeout == -1 无事件将阻塞 */
+    int timeMS = -1;
     if(!isClose_) { LOG_INFO("========== Server start =========="); }
     while(!isClose_) {
         if(timeoutMS_ > 0) {
@@ -83,23 +107,13 @@ void WebServer::Start() {
         }
         int eventCnt = epoller_->Wait(timeMS);
         for(int i = 0; i < eventCnt; i++) {
-            /* 处理事件 */
             int fd = epoller_->GetEventFd(i);
             uint32_t events = epoller_->GetEvents(i);
             if(fd == listenFd_) {
                 DealListen_();
             }
             else if(events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR)) {
-                assert(users_.count(fd) > 0);
-                CloseConn_(&users_[fd]);
-            }
-            else if(events & EPOLLIN) {
-                assert(users_.count(fd) > 0);
-                DealRead_(&users_[fd]);
-            }
-            else if(events & EPOLLOUT) {
-                assert(users_.count(fd) > 0);
-                DealWrite_(&users_[fd]);
+                LOG_WARN("Unexpected event on fd: %d", fd);
             } else {
                 LOG_ERROR("Unexpected event");
             }
@@ -116,22 +130,13 @@ void WebServer::SendError_(int fd, const char*info) {
     close(fd);
 }
 
-void WebServer::CloseConn_(HttpConn* client) {
-    assert(client);
-    LOG_INFO("Client[%d] quit!", client->GetFd());
-    epoller_->DelFd(client->GetFd());
-    client->Close();
-}
-
 void WebServer::AddClient_(int fd, sockaddr_in addr) {
     assert(fd > 0);
-    users_[fd].init(fd, addr);
-    if(timeoutMS_ > 0) {
-        timer_->add(fd, timeoutMS_, std::bind(&WebServer::CloseConn_, this, &users_[fd]));
-    }
-    epoller_->AddFd(fd, EPOLLIN | connEvent_);
-    SetFdNonblock(fd);
-    LOG_INFO("Client[%d] in!", users_[fd].GetFd());
+    
+    int idx = nextReactorIndex_++ % subReactorNum_;
+    LOG_DEBUG("MainReactor: Assigning fd %d to SubReactor[%d]", fd, idx);
+    
+    subReactors_[idx]->AddConnection(fd, addr);
 }
 
 void WebServer::DealListen_() {
@@ -149,65 +154,6 @@ void WebServer::DealListen_() {
     } while(listenEvent_ & EPOLLET);
 }
 
-void WebServer::DealRead_(HttpConn* client) {
-    assert(client);
-    ExtentTime_(client);
-    threadpool_->AddTask(std::bind(&WebServer::OnRead_, this, client));
-}
-
-void WebServer::DealWrite_(HttpConn* client) {
-    assert(client);
-    ExtentTime_(client);
-    threadpool_->AddTask(std::bind(&WebServer::OnWrite_, this, client));
-}
-
-void WebServer::ExtentTime_(HttpConn* client) {
-    assert(client);
-    if(timeoutMS_ > 0) { timer_->adjust(client->GetFd(), timeoutMS_); }
-}
-
-void WebServer::OnRead_(HttpConn* client) {
-    assert(client);
-    int ret = -1;
-    int readErrno = 0;
-    ret = client->read(&readErrno);
-    if(ret <= 0 && readErrno != EAGAIN) {
-        CloseConn_(client);
-        return;
-    }
-    OnProcess(client);
-}
-
-void WebServer::OnProcess(HttpConn* client) {
-    if(client->process()) {
-        epoller_->ModFd(client->GetFd(), connEvent_ | EPOLLOUT);
-    } else {
-        epoller_->ModFd(client->GetFd(), connEvent_ | EPOLLIN);
-    }
-}
-
-void WebServer::OnWrite_(HttpConn* client) {
-    assert(client);
-    int ret = -1;
-    int writeErrno = 0;
-    ret = client->write(&writeErrno);
-    if(client->ToWriteBytes() == 0) {
-        /* 传输完成 */
-        if(client->IsKeepAlive()) {
-            OnProcess(client);
-            return;
-        }
-    }
-    else if(ret < 0) {
-        if(writeErrno == EAGAIN) {
-            /* 继续传输 */
-            epoller_->ModFd(client->GetFd(), connEvent_ | EPOLLOUT);
-            return;
-        }
-    }
-    CloseConn_(client);
-}
-
 /* Create listenFd */
 bool WebServer::InitSocket_() {
     int ret;
@@ -221,7 +167,6 @@ bool WebServer::InitSocket_() {
     addr.sin_port = htons(port_);
     struct linger optLinger = { 0 };
     if(openLinger_) {
-        /* 优雅关闭: 直到所剩数据发送完毕或超时 */
         optLinger.l_onoff = 1;
         optLinger.l_linger = 1;
     }
@@ -240,8 +185,6 @@ bool WebServer::InitSocket_() {
     }
 
     int optval = 1;
-    /* 端口复用 */
-    /* 只有最后一个套接字会正常接收数据。 */
     ret = setsockopt(listenFd_, SOL_SOCKET, SO_REUSEADDR, (const void*)&optval, sizeof(int));
     if(ret == -1) {
         LOG_ERROR("set socket setsockopt error !");
@@ -269,7 +212,7 @@ bool WebServer::InitSocket_() {
         return false;
     }
     SetFdNonblock(listenFd_);
-    LOG_INFO("Server port:%d", port_);
+    LOG_INFO("MainReactor: Server port:%d", port_);
     return true;
 }
 
@@ -277,5 +220,3 @@ int WebServer::SetFdNonblock(int fd) {
     assert(fd > 0);
     return fcntl(fd, F_SETFL, fcntl(fd, F_GETFD, 0) | O_NONBLOCK);
 }
-
-
