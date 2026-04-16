@@ -176,6 +176,14 @@ void HttpRequest::ParseFromUrlencoded_() {
 
 bool HttpRequest::UserVerify(const string &name, const string &pwd, bool isLogin) {
     if(name == "" || pwd == "") { return false; }
+    
+    // 限制输入长度，防止缓冲区溢出和SQL语句过长
+    const size_t MAX_INPUT_LEN = 64;
+    if(name.length() > MAX_INPUT_LEN || pwd.length() > MAX_INPUT_LEN) {
+        LOG_ERROR("Input too long: name=%zu, pwd=%zu", name.length(), pwd.length());
+        return false;
+    }
+    
     LOG_INFO("Verify name:%s pwd:%s", name.c_str(), pwd.c_str());
     MYSQL* sql;
     SqlConnRAII(&sql,  SqlConnPool::Instance());
@@ -183,17 +191,32 @@ bool HttpRequest::UserVerify(const string &name, const string &pwd, bool isLogin
     
     bool flag = false;
     unsigned int j = 0;
-    char order[256] = { 0 };
+    // 分配足够大的缓冲区：用户名64*2 + 密码64*2 + SQL语句固定部分 + 安全余量
+    const size_t ORDER_SIZE = 512;
+    char* order = new char[ORDER_SIZE]();
     MYSQL_FIELD *fields = nullptr;
     MYSQL_RES *res = nullptr;
     
+    // 分配足够大的缓冲区：原字符串长度的2倍+1（用于转义后的字符和结束符）
+    size_t name_len = name.length();
+    size_t pwd_len = pwd.length();
+    char* escaped_name = new char[name_len * 2 + 1]();
+    char* escaped_pwd = new char[pwd_len * 2 + 1]();
+    
+    // 转义用户输入，防止SQL注入
+    mysql_real_escape_string(sql, escaped_name, name.c_str(), name_len);
+    mysql_real_escape_string(sql, escaped_pwd, pwd.c_str(), pwd_len);
+    
     if(!isLogin) { flag = true; }
     /* 查询用户及密码 */
-    snprintf(order, 256, "SELECT username, password FROM user WHERE username='%s' LIMIT 1", name.c_str());
+    snprintf(order, ORDER_SIZE, "SELECT username, password FROM user WHERE username='%s' LIMIT 1", escaped_name);
     LOG_DEBUG("%s", order);
 
     if(mysql_query(sql, order)) { 
         mysql_free_result(res);
+        delete[] order;
+        delete[] escaped_name;
+        delete[] escaped_pwd;
         return false; 
     }
     res = mysql_store_result(sql);
@@ -221,8 +244,8 @@ bool HttpRequest::UserVerify(const string &name, const string &pwd, bool isLogin
     /* 注册行为 且 用户名未被使用*/
     if(!isLogin && flag == true) {
         LOG_DEBUG("regirster!");
-        bzero(order, 256);
-        snprintf(order, 256,"INSERT INTO user(username, password) VALUES('%s','%s')", name.c_str(), pwd.c_str());
+        bzero(order, ORDER_SIZE);
+        snprintf(order, ORDER_SIZE,"INSERT INTO user(username, password) VALUES('%s','%s')", escaped_name, escaped_pwd);
         LOG_DEBUG( "%s", order);
         if(mysql_query(sql, order)) { 
             LOG_DEBUG( "Insert error!");
@@ -230,6 +253,12 @@ bool HttpRequest::UserVerify(const string &name, const string &pwd, bool isLogin
         }
         flag = true;
     }
+    
+    // 释放动态分配的内存
+    delete[] order;
+    delete[] escaped_name;
+    delete[] escaped_pwd;
+    
     SqlConnPool::Instance()->FreeConn(sql);
     LOG_DEBUG( "UserVerify success!!");
     return flag;
