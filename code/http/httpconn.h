@@ -3,12 +3,12 @@
  * @Date         : 2020-06-15
  * @copyleft Apache 2.0
  */ 
-
 #ifndef HTTP_CONN_H
 #define HTTP_CONN_H
 
 #include <sys/types.h>
 #include <sys/uio.h>     // readv/writev
+#include <sys/sendfile.h> // sendfile
 #include <arpa/inet.h>   // sockaddr_in
 #include <stdlib.h>      // atoi()
 #include <errno.h>      
@@ -44,7 +44,7 @@ public:
     bool process();
 
     int ToWriteBytes() { 
-        return iov_[0].iov_len + iov_[1].iov_len; 
+        return iov_[0].iov_len + response_.FileLen() - response_.FileOffset(); 
     }
 
     bool IsKeepAlive() const {
@@ -65,11 +65,14 @@ private:
     int iovCnt_;
     struct iovec iov_[2];
     
-    Buffer readBuff_; // 读缓冲区
-    Buffer writeBuff_; // 写缓冲区
+    Buffer readBuff_;
+    Buffer writeBuff_;
 
     HttpRequest request_;
     HttpResponse response_;
+    
+    ssize_t SendFileWithSendfile(int* saveErrno);
+    ssize_t SendFileWithWritev(int* saveErrno);
 };
 
 

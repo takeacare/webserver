@@ -32,7 +32,7 @@ void HttpConn::init(int fd, const sockaddr_in& addr) {
 }
 
 void HttpConn::Close() {
-    response_.UnmapFile();
+    response_.CloseFile();
     if(isClose_ == false){
         isClose_ = true; 
         userCount--;
@@ -69,6 +69,75 @@ ssize_t HttpConn::read(int* saveErrno) {
 }
 
 ssize_t HttpConn::write(int* saveErrno) {
+    ssize_t totalSent = 0;
+    
+    if (iov_[0].iov_len > 0) {
+        ssize_t headerSent = 0;
+        do {
+            headerSent = writev(fd_, iov_, iovCnt_);
+            if (headerSent <= 0) {
+                *saveErrno = errno;
+                return -1;
+            }
+            totalSent += headerSent;
+            
+            if (static_cast<size_t>(headerSent) >= iov_[0].iov_len) {
+                size_t remaining = headerSent - iov_[0].iov_len;
+                iov_[0].iov_len = 0;
+                if (iovCnt_ == 2 && remaining > 0) {
+                    iov_[1].iov_base = static_cast<char*>(iov_[1].iov_base) + remaining;
+                    iov_[1].iov_len -= remaining;
+                }
+                break;
+            } else {
+                iov_[0].iov_base = static_cast<char*>(iov_[0].iov_base) + headerSent;
+                iov_[0].iov_len -= headerSent;
+                writeBuff_.Retrieve(headerSent);
+            }
+        } while (isET);
+    }
+    
+    if (response_.FileFd() >= 0 && response_.FileLen() > response_.FileOffset()) {
+        ssize_t fileSent = SendFileWithSendfile(saveErrno);
+        if (fileSent < 0) {
+            if (*saveErrno == EAGAIN) {
+                return totalSent;
+            }
+            return -1;
+        }
+        totalSent += fileSent;
+    }
+    
+    return totalSent;
+}
+
+ssize_t HttpConn::SendFileWithSendfile(int* saveErrno) {
+    ssize_t len = -1;
+    off_t offset = response_.FileOffset();
+    size_t remaining = response_.FileLen() - offset;
+    
+    do {
+        len = sendfile(fd_, response_.FileFd(), &offset, remaining);
+        if (len > 0) {
+            response_.AdvanceOffset(len);
+            remaining -= len;
+            LOG_DEBUG("sendfile sent %ld bytes, remaining %zu", len, remaining);
+        } else if (len == 0) {
+            break;
+        } else {
+            *saveErrno = errno;
+            if (errno == EAGAIN || errno == EINTR) {
+                return response_.FileOffset() > 0 ? static_cast<ssize_t>(response_.FileOffset()) : -1;
+            }
+            LOG_ERROR("sendfile error: %d", errno);
+            return -1;
+        }
+    } while (isET && remaining > 0);
+    
+    return static_cast<ssize_t>(response_.FileOffset());
+}
+
+ssize_t HttpConn::SendFileWithWritev(int* saveErrno) {
     ssize_t len = -1;
     do {
         len = writev(fd_, iov_, iovCnt_);
@@ -76,7 +145,7 @@ ssize_t HttpConn::write(int* saveErrno) {
             *saveErrno = errno;
             break;
         }
-        if(iov_[0].iov_len + iov_[1].iov_len  == 0) { break; } /* 传输结束 */
+        if(iov_[0].iov_len + iov_[1].iov_len  == 0) { break; }
         else if(static_cast<size_t>(len) > iov_[0].iov_len) {
             iov_[1].iov_base = (uint8_t*) iov_[1].iov_base + (len - iov_[0].iov_len);
             iov_[1].iov_len -= (len - iov_[0].iov_len);
@@ -107,17 +176,13 @@ bool HttpConn::process() {
     }
 
     response_.MakeResponse(writeBuff_);
-    /* 响应头 */
     iov_[0].iov_base = const_cast<char*>(writeBuff_.Peek());
     iov_[0].iov_len = writeBuff_.ReadableBytes();
     iovCnt_ = 1;
 
-    /* 文件 */
-    if(response_.FileLen() > 0  && response_.File()) {
-        iov_[1].iov_base = response_.File();
-        iov_[1].iov_len = response_.FileLen();
+    if(response_.FileLen() > 0) {
         iovCnt_ = 2;
     }
-    LOG_DEBUG("filesize:%d, %d  to %d", response_.FileLen() , iovCnt_, ToWriteBytes());
+    LOG_DEBUG("filesize:%zu, %d to write", response_.FileLen(), iovCnt_);
     return true;
 }

@@ -47,26 +47,31 @@ HttpResponse::HttpResponse() {
     path_ = srcDir_ = "";
     isKeepAlive_ = false;
     mmFile_ = nullptr; 
+    fileFd_ = -1;
+    fileOffset_ = 0;
     mmFileStat_ = { 0 };
 };
 
 HttpResponse::~HttpResponse() {
     UnmapFile();
+    CloseFile();
 }
 
 void HttpResponse::Init(const string& srcDir, string& path, bool isKeepAlive, int code){
     assert(srcDir != "");
     if(mmFile_) { UnmapFile(); }
+    if(fileFd_ >= 0) { CloseFile(); }
     code_ = code;
     isKeepAlive_ = isKeepAlive;
     path_ = path;
     srcDir_ = srcDir;
     mmFile_ = nullptr; 
+    fileFd_ = -1;
+    fileOffset_ = 0;
     mmFileStat_ = { 0 };
 }
 
 void HttpResponse::MakeResponse(Buffer& buff) {
-    /* 判断请求的资源文件 */
     if(stat((srcDir_ + path_).data(), &mmFileStat_) < 0 || S_ISDIR(mmFileStat_.st_mode)) {
         code_ = 404;
     }
@@ -80,10 +85,6 @@ void HttpResponse::MakeResponse(Buffer& buff) {
     AddStateLine_(buff);
     AddHeader_(buff);
     AddContent_(buff);
-}
-
-char* HttpResponse::File() {
-    return mmFile_;
 }
 
 size_t HttpResponse::FileLen() const {
@@ -127,16 +128,11 @@ void HttpResponse::AddContent_(Buffer& buff) {
         return; 
     }
 
-    /* 将文件映射到内存提高文件的访问速度 
-        MAP_PRIVATE 建立一个写入时拷贝的私有映射*/
+    fileFd_ = srcFd;
+    fileOffset_ = 0;
+    
     LOG_DEBUG("file path %s", (srcDir_ + path_).data());
-    int* mmRet = (int*)mmap(0, mmFileStat_.st_size, PROT_READ, MAP_PRIVATE, srcFd, 0);
-    if(*mmRet == -1) {
-        ErrorContent(buff, "File NotFound!");
-        return; 
-    }
-    mmFile_ = (char*)mmRet;
-    close(srcFd);
+    
     buff.Append("Content-length: " + to_string(mmFileStat_.st_size) + "\r\n\r\n");
 }
 
@@ -147,8 +143,15 @@ void HttpResponse::UnmapFile() {
     }
 }
 
+void HttpResponse::CloseFile() {
+    if(fileFd_ >= 0) {
+        close(fileFd_);
+        fileFd_ = -1;
+        fileOffset_ = 0;
+    }
+}
+
 string HttpResponse::GetFileType_() {
-    /* 判断文件类型 */
     string::size_type idx = path_.find_last_of('.');
     if(idx == string::npos) {
         return "text/plain";
