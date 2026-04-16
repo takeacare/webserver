@@ -187,9 +187,15 @@ bool HttpRequest::UserVerify(const string &name, const string &pwd, bool isLogin
     MYSQL_FIELD *fields = nullptr;
     MYSQL_RES *res = nullptr;
     
+    // 转义用户输入，防止SQL注入
+    char escaped_name[256] = { 0 };
+    char escaped_pwd[256] = { 0 };
+    mysql_real_escape_string(sql, escaped_name, name.c_str(), name.length());
+    mysql_real_escape_string(sql, escaped_pwd, pwd.c_str(), pwd.length());
+    
     if(!isLogin) { flag = true; }
     /* 查询用户及密码 */
-    snprintf(order, 256, "SELECT username, password FROM user WHERE username='%s' LIMIT 1", name.c_str());
+    snprintf(order, 256, "SELECT username, password FROM user WHERE username='%s' LIMIT 1", escaped_name);
     LOG_DEBUG("%s", order);
 
     if(mysql_query(sql, order)) { 
@@ -222,7 +228,7 @@ bool HttpRequest::UserVerify(const string &name, const string &pwd, bool isLogin
     if(!isLogin && flag == true) {
         LOG_DEBUG("regirster!");
         bzero(order, 256);
-        snprintf(order, 256,"INSERT INTO user(username, password) VALUES('%s','%s')", name.c_str(), pwd.c_str());
+        snprintf(order, 256,"INSERT INTO user(username, password) VALUES('%s','%s')", escaped_name, escaped_pwd);
         LOG_DEBUG( "%s", order);
         if(mysql_query(sql, order)) { 
             LOG_DEBUG( "Insert error!");
